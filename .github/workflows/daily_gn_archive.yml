@@ -1,0 +1,66 @@
+name: Daily TDX GN Concept Archive
+
+on:
+  schedule:
+    # 北京时间周一至周五 16:05 主抓（UTC 08:05）
+    - cron: "5 8 * * 1-5"
+    # 北京时间周一至周五 18:35 幂等补漏（UTC 10:35，若 16:05 已成功则秒级跳过）
+    - cron: "35 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "指定归档日期 YYYY-MM-DD（留空则按北京时间今日）"
+        required: false
+        default: ""
+      force:
+        description: "是否强制覆盖当日已有归档"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tdx-gn-daily-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run TDX GN daily archive (dynamic discovery + BestIP)
+        env:
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          args=()
+          if [ -n "$INPUT_DATE" ]; then
+            args+=(--date "$INPUT_DATE")
+          fi
+          if [ "$INPUT_FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 scripts/archive_tdx_gn.py "${args[@]}"
+
+      - name: Commit and push archive if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --cached --quiet; then
+            echo "当日无新增或变更归档，跳过提交。"
+            exit 0
+          fi
+          CST_DATE=$(TZ='Asia/Shanghai' date +%Y-%m-%d)
+          git commit -m "chore(archive): 归档 ${CST_DATE} 通达信 GN 概念快照"
+          git push

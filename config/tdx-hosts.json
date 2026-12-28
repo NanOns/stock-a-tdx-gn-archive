@@ -1,0 +1,30 @@
+{
+  "contract": "STOCK-A-TDX-GN-ARCHIVE-HOSTS/R1",
+  "description": "通达信公开行情主站动态发现清单来源与兜底公网种子节点（零源码硬编码）",
+  "discovery_policy": {
+    "max_candidates": 32,
+    "probe_workers": 8,
+    "probe_timeout_seconds": 2.5,
+    "download_timeout_seconds": 10.0,
+    "list_fetch_timeout_seconds": 6.0,
+    "max_list_bytes": 262144
+  },
+  "public_list_sources": [
+    {
+      "name": "PYTDX_OFFICIAL_HOSTS",
+      "url": "https://raw.githubusercontent.com/rainx/pytdx/master/pytdx/config/hosts.py",
+      "allowed_host": "raw.githubusercontent.com",
+      "enabled": true
+    }
+  ],
+  "seed_hosts": [
+    { "name": "上海华为云主站", "host": "124.71.187.122", "port": 7709 },
+    { "name": "上海腾讯云主站", "host": "122.51.120.217", "port": 7709 },
+    { "name": "上海双线主站", "host": "123.60.164.122", "port": 7709 },
+    { "name": "北京腾讯云主站", "host": "101.42.240.54", "port": 7709 },
+    { "name": "上海腾讯云备站", "host": "111.229.247.189", "port": 7709 },
+    { "name": "上海华为云备站", "host": "124.70.199.56", "port": 7709 },
+    { "name": "深圳双线主站", "host": "119.147.212.81", "port": 7709 },
+    { "name": "广州双线主站", "host": "113.105.142.162", "port": 7709 }
+  ]
+}
