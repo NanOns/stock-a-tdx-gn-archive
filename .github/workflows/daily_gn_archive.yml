@@ -38,10 +38,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run TDX GN daily archive (dynamic discovery + BestIP)
+      - name: Run TDX GN daily archive (49-host official pool + business probe)
         env:
           INPUT_DATE: ${{ inputs.date }}
           INPUT_FORCE: ${{ inputs.force }}
+          STOCK_A_TDX_HOSTS: ${{ vars.STOCK_A_TDX_HOSTS }}
         run: |
           args=()
           if [ -n "$INPUT_DATE" ]; then

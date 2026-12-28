@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """通达信概念板块（infoharbor_block.dat）每日静默自动归档脚本。
 
-设计特点：
-1. 纯 Python 3.10+ 标准库实现（零第三方依赖），适用于 GitHub Actions 秒级运行；
-2. 动态主站发现 + 并发测速（BestIP）：
-   - 从 config/tdx-hosts.json 读取白名单公开清单 URL（正则静态提取公网 IPv4+7709，绝不执行远端代码）
-     与兜底公网种子池；
-   - 8 线程并发执行 TCP + 0x000D 握手 + 0x02C5 元信息验活，按真实 RTT 优选最快可用节点；
-3. 完整性校验（与 Stock A 解析口径 100% 一致）：
-   - 完整分块校验字节长度；
-   - 内存解析校验合法 GN 概念数、标的数与成员数均 > 0，防止上游异常写入脏文件；
-4. 不可变按日分区归档 + 幂等补漏：
-   - 归档至 data/raw/YYYY/YYYY-MM-DD_infoharbor_block.dat.gz；
-   - 更新 data/manifest.json（含 raw_sha256 / gzip_sha256 / 概念数 / 成员数 / 捕获时间）；
-   - 当日已归档且未指定 --force 时秒级跳过，天然适配 16:05 主抓 + 18:35 幂等补漏。
+100% 对齐 Stock A 主项目最新中心方案（commit 76ae94e）：
+1. 零第三方依赖、零外部停更 GitHub 清单依赖、零源码 IP 硬编码；
+2. 候选池来源优先级：
+   - 环境变量 `STOCK_A_TDX_HOSTS`（可选手动覆盖/追加，逗号分隔 `host:port`）；
+   - 配置契约基准池（`config/tdx-hosts.json` 的 49 台官方多云双线 7709 主站）；
+3. 业务级真验活：16 线程并发对全池发 `0x000D` 握手 + `0x02C5` 校验 `infoharbor_block.dat`
+   合法字节数 > 0，彻底过滤“TCP 连通但返回空壳”的坏节点，按实测 RTT 排序择优下载；
+4. 协议安全护栏：
+   - 严格公网 IPv4 校验防 SSRF；
+   - `zlib.decompressobj().decompress(payload, raw_len + 1)` 配合 EOF 校验防 zip bomb；
+   - 分块次数上限 `max_chunks` + 总下载 `deadline` 保护防慢速异常主站拖死；
+   - 与 Stock A 同源的 GN 概念解析校验（过滤非题材 ID，确认概念/标的/成员数均 > 0）；
+5. 不可变按日分区归档 + 幂等补漏：
+   - 归档至 `data/raw/YYYY/YYYY-MM-DD_infoharbor_block.dat.gz`（固定 `mtime=0` 确定性压缩）；
+   - 原子更新 `data/manifest.json`（含 `raw_sha256` / `gzip_sha256` / 概念数 / 成员数 / 捕获时间）；
+   - 当日已归档且未传 `--force` 时秒级跳过，天然适配 16:05 主抓 + 18:35 幂等补漏。
 """
 
 from __future__ import annotations
@@ -23,11 +26,11 @@ import gzip
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import socket
-import ssl
 import struct
-import sys
+import threading
 import time
 import zlib
 from collections.abc import Mapping, Sequence
@@ -36,13 +39,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.error import URLError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 TARGET_FILE = "infoharbor_block.dat"
 PROTOCOL_NAME = "TDX_ONLINE_TCP_06B9"
+ENV_HOSTS_KEY = "STOCK_A_TDX_HOSTS"
 
 _PREFIX_REQ = 0x0C
 _PREFIX_RESP = b"\xb1\xcb\x74\x00"
@@ -52,9 +53,6 @@ _TYPE_BLOCK_META = 0x02C5
 _TYPE_BLOCK_INFO = 0x06B9
 _CHUNK_SIZE = 0x7530  # 30,000 字节/块
 
-_PYTDX_HOST_TUPLE_RE = re.compile(
-    r"""\(\s*(['"])[^'"\r\n]{0,160}\1\s*,\s*(['"])([0-9]{1,3}(?:\.[0-9]{1,3}){3})\2\s*,\s*(\d{2,5})\s*\)"""
-)
 _RE_CONCEPT_MEMBER = re.compile(rb"^([012])#([0-9]{6})$")
 _TDX_MARKET_SUFFIX: dict[bytes, str] = {b"0": "SZ", b"1": "SH", b"2": "BJ"}
 
@@ -80,6 +78,7 @@ class DownloadResult:
     latency_ms: int
     discovery_source: str
     probed_candidates: int
+    reachable_candidates: int
 
 
 def now_cst() -> datetime:
@@ -87,6 +86,7 @@ def now_cst() -> datetime:
 
 
 def is_public_ipv4(host: str) -> bool:
+    """仅允许全局可路由公网 IPv4，防止私网/回环/保留段 SSRF。"""
     try:
         addr = ipaddress.ip_address(host.strip())
     except ValueError:
@@ -102,117 +102,64 @@ def is_public_ipv4(host: str) -> bool:
     )
 
 
-def parse_public_host_list(
-    text: str, *, max_bytes: int = 262_144, allowed_ports: set[int] | None = None
-) -> tuple[tuple[str, int], ...]:
-    if not isinstance(text, str) or len(text.encode("utf-8")) > max_bytes:
-        return ()
-    ports_ok = allowed_ports if allowed_ports is not None else {7709}
-    out: list[tuple[str, int]] = []
+def _parse_env_override_hosts() -> list[HostCandidate]:
+    raw = (os.environ.get(ENV_HOSTS_KEY) or "").strip()
+    if not raw:
+        return []
+    out: list[HostCandidate] = []
     seen: set[tuple[str, int]] = set()
-    for match in _PYTDX_HOST_TUPLE_RE.finditer(text):
-        host = match.group(3).strip()
-        port = int(match.group(4))
-        if port not in ports_ok or not is_public_ipv4(host):
+    for token in raw.split(","):
+        item = token.strip()
+        if not item:
             continue
-        pair = (host, port)
-        if pair not in seen:
-            seen.add(pair)
-            out.append(pair)
-    return tuple(out)
+        if ":" in item:
+            h, p_s = item.rsplit(":", 1)
+            if not p_s.isdecimal():
+                continue
+            port = int(p_s)
+        else:
+            h, port = item, 7709
+        if is_public_ipv4(h) and (1 <= port <= 65535) and (h, port) not in seen:
+            seen.add((h, port))
+            out.append(HostCandidate(host=h, port=port, source="ENV_OVERRIDE"))
+    return out
 
 
-def _fetch_public_list_text(
-    url: str, *, allowed_host: str, timeout_seconds: float, max_bytes: int
-) -> str:
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname != allowed_host:
-        raise ValueError("公开主站清单 URL 不符合白名单约束")
-
-    class _LockedRedirectHandler(HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            np = urlsplit(newurl)
-            if (
-                np.scheme != "https"
-                or np.hostname != allowed_host
-                or np.port not in (None, 443)
-                or np.query
-            ):
-                raise URLError("公开主站清单重定向超出批准主机")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    opener = build_opener(
-        _LockedRedirectHandler(), HTTPSHandler(context=ssl.create_default_context())
-    )
-    req = Request(url, headers={"User-Agent": "Stock-A-TDX-GN-Archive/1"})
-    with opener.open(req, timeout=timeout_seconds) as resp:
-        final_p = urlsplit(resp.geturl())
-        if (
-            final_p.scheme != "https"
-            or final_p.hostname != allowed_host
-            or getattr(resp, "status", 200) != 200
-        ):
-            raise ValueError("公开主站清单响应非法")
-        payload = resp.read(max_bytes + 1)
-    if not payload or len(payload) > max_bytes:
-        raise ValueError("公开主站清单为空或超出字节上限")
-    return payload.decode("utf-8", errors="replace")
-
-
-def discover_candidates(
-    config_path: Path, *, enable_online_list: bool = True
+def load_candidates_and_policy(
+    config_path: Path,
 ) -> tuple[list[HostCandidate], dict[str, Any]]:
     raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    policy = dict(raw.get("discovery_policy") or {})
-    max_candidates = int(policy.get("max_candidates", 32))
-    list_timeout = float(policy.get("list_fetch_timeout_seconds", 6.0))
-    max_list_bytes = int(policy.get("max_list_bytes", 262_144))
+    if (
+        not isinstance(raw, dict)
+        or raw.get("contract") != "STOCK-A-TDX-HOSTS/R1"
+        or not isinstance(raw.get("seed_hosts"), list)
+    ):
+        raise ValueError("tdx-hosts.json 合同标识或 seed_hosts 节点非法")
 
-    candidates: list[HostCandidate] = []
+    policy = (
+        dict(raw.get("probe_policy"))
+        if isinstance(raw.get("probe_policy"), Mapping)
+        else {}
+    )
+    out: list[HostCandidate] = []
     seen: set[tuple[str, int]] = set()
 
-    def _add(host: str, port: int, source: str) -> None:
-        if len(candidates) >= max_candidates:
-            return
-        if not is_public_ipv4(host) or not (1 <= int(port) <= 65535):
-            return
-        key = (host.strip(), int(port))
+    for cand in _parse_env_override_hosts():
+        key = (cand.host, cand.port)
         if key not in seen:
             seen.add(key)
-            candidates.append(HostCandidate(host=key[0], port=key[1], source=source))
-
-    if enable_online_list:
-        for src in raw.get("public_list_sources") or ():
-            if not isinstance(src, Mapping) or not src.get("enabled", True):
-                continue
-            url = str(src.get("url") or "").strip()
-            allowed_host = str(src.get("allowed_host") or "").strip()
-            src_name = str(src.get("name") or "PUBLIC_LIST").strip()
-            if not url or not allowed_host:
-                continue
-            try:
-                text = _fetch_public_list_text(
-                    url,
-                    allowed_host=allowed_host,
-                    timeout_seconds=list_timeout,
-                    max_bytes=max_list_bytes,
-                )
-                for h, p in parse_public_host_list(text, max_bytes=max_list_bytes):
-                    _add(h, p, f"ONLINE_LIST:{src_name}")
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[WARN] 拉取公开主站清单 {src_name} 失败（自动降级种子池）：{exc}",
-                    file=sys.stderr,
-                )
+            out.append(cand)
 
     for item in raw.get("seed_hosts") or ():
         if not isinstance(item, Mapping):
             continue
-        _add(
-            str(item.get("host") or ""), int(item.get("port") or 7709), "CONTRACT_SEED"
-        )
+        h = str(item.get("host") or "").strip()
+        p = int(item.get("port") or 7709)
+        if is_public_ipv4(h) and (1 <= p <= 65535) and (h, p) not in seen:
+            seen.add((h, p))
+            out.append(HostCandidate(host=h, port=p, source="CONTRACT_SEED"))
 
-    return candidates, policy
+    return out, policy
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -247,7 +194,7 @@ def _send_frame(
     while bytes(hdr4) != _PREFIX_RESP:
         scan_guard += 1
         if scan_guard > 4096:
-            raise ValueError("通达信响应帧头对齐失败")
+            raise ValueError("通达信响应帧头对齐失败（疑似协议变更或异常响应）")
         hdr4 = hdr4[1:] + _recv_exact(sock, 1)
     rest = _recv_exact(sock, 12)
     _ctrl, _resp_mid, _unk, _resp_type, zip_len, raw_len = struct.unpack(
@@ -255,15 +202,23 @@ def _send_frame(
     )
     payload = _recv_exact(sock, zip_len)
     if zip_len != raw_len:
-        payload = zlib.decompress(payload)
+        decomp = zlib.decompressobj()
+        payload = decomp.decompress(payload, raw_len + 1)
+        if not decomp.eof or len(payload) != raw_len:
+            raise ValueError(
+                f"通达信响应解压长度超限或未完整结束：预期 {raw_len} 字节，实际 {len(payload)} 字节"
+            )
     if len(payload) != raw_len:
-        raise ValueError(f"响应解压长度不匹配：预期 {raw_len}，实得 {len(payload)}")
+        raise ValueError(
+            f"通达信响应解压长度不匹配：预期 {raw_len} 字节，实际 {len(payload)} 字节"
+        )
     return payload
 
 
 def _probe_single_host(
     cand: HostCandidate, *, timeout_seconds: float
 ) -> HostCandidate | None:
+    """业务级真验活：TCP + 0x000D 握手 + 0x02C5 校验目标板块文件字节数 > 0，过滤空壳节点。"""
     t0 = time.perf_counter()
     name_bytes = TARGET_FILE.encode("ascii")
     try:
@@ -294,9 +249,10 @@ def _probe_single_host(
 def rank_best_hosts(
     candidates: Sequence[HostCandidate],
     *,
-    probe_timeout: float = 2.5,
-    max_workers: int = 8,
+    probe_timeout: float = 1.5,
+    max_workers: int = 16,
 ) -> list[HostCandidate]:
+    """并发业务级验活测速全部候选主站，返回按实测延迟升序排列的真可用列表。"""
     if not candidates:
         return []
     workers = max(1, min(int(max_workers), len(candidates)))
@@ -320,7 +276,11 @@ def rank_best_hosts(
 
 
 def _download_from_host(
-    cand: HostCandidate, *, timeout_seconds: float, probed_candidates: int
+    cand: HostCandidate,
+    *,
+    timeout_seconds: float,
+    probed_candidates: int,
+    reachable_candidates: int,
 ) -> DownloadResult:
     t0 = time.perf_counter()
     name_bytes = TARGET_FILE.encode("ascii")
@@ -343,7 +303,19 @@ def _download_from_host(
 
         out = bytearray()
         offset = 0
+        max_chunks = (total_size // _CHUNK_SIZE) * 4 + 64
+        deadline = time.perf_counter() + max(float(timeout_seconds) * 4.0, 30.0)
+        chunk_count = 0
         while offset < total_size:
+            chunk_count += 1
+            if chunk_count > max_chunks:
+                raise ValueError(
+                    f"文件 {TARGET_FILE} 分块次数超限（{chunk_count} > {max_chunks}），疑似异常主站"
+                )
+            if time.perf_counter() > deadline:
+                raise TimeoutError(
+                    f"文件 {TARGET_FILE} 下载总耗时超限（offset={offset}/{total_size}）"
+                )
             req_size = min(_CHUNK_SIZE, total_size - offset)
             msg_id += 1
             req_payload = (
@@ -371,6 +343,7 @@ def _download_from_host(
         latency_ms=elapsed_ms,
         discovery_source=cand.source,
         probed_candidates=probed_candidates,
+        reachable_candidates=reachable_candidates,
     )
 
 
@@ -432,30 +405,32 @@ def validate_gn_bytes(raw_bytes: bytes) -> dict[str, int]:
     }
 
 
-def download_best_gn(
-    config_path: Path, *, enable_online_list: bool = True
-) -> tuple[DownloadResult, dict[str, int]]:
-    candidates, policy = discover_candidates(
-        config_path, enable_online_list=enable_online_list
-    )
+def download_best_gn(config_path: Path) -> tuple[DownloadResult, dict[str, int]]:
+    candidates, policy = load_candidates_and_policy(config_path)
     if not candidates:
-        raise RuntimeError("动态发现未获得任何有效公网通达信行情主站候选")
+        raise RuntimeError("配置基准池未获得任何有效公网通达信行情主站候选")
 
-    probe_timeout = float(policy.get("probe_timeout_seconds", 2.5))
-    probe_workers = int(policy.get("probe_workers", 8))
-    download_timeout = float(policy.get("download_timeout_seconds", 10.0))
+    probe_timeout = float(policy.get("probe_timeout_seconds", 1.5))
+    probe_workers = int(policy.get("probe_workers", 16))
+    fast_pool_size = int(policy.get("fast_pool_size", 5))
+    download_timeout = float(policy.get("download_timeout_seconds", 8.0))
 
     ranked = rank_best_hosts(
         candidates, probe_timeout=probe_timeout, max_workers=probe_workers
     )
-    attempt_order = ranked if ranked else list(candidates[:8])
+    if not ranked:
+        raise RuntimeError(
+            f"49 台官方主站池并发业务验活全挂（共探测 {len(candidates)} 台），拒绝写入脏数据"
+        )
+
     errors: list[str] = []
-    for cand in attempt_order:
+    for cand in ranked[: max(fast_pool_size, 8)]:
         try:
             dl = _download_from_host(
                 cand,
                 timeout_seconds=download_timeout,
                 probed_candidates=len(candidates),
+                reachable_candidates=len(ranked),
             )
             stats = validate_gn_bytes(dl.raw_bytes)
             return dl, stats
@@ -463,7 +438,7 @@ def download_best_gn(
             errors.append(f"{cand.host}:{cand.port}({type(exc).__name__}: {exc})")
 
     raise RuntimeError(
-        f"动态探测 {len(candidates)} 个主站后全部下载或校验失败："
+        f"业务验活通过 {len(ranked)}/{len(candidates)} 台，但下载或解析失败："
         + "; ".join(errors[:4])
     )
 
@@ -472,15 +447,27 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _atomic_write_bytes(target: Path, content: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(content)
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def run_archive(
     *,
-    repo_root: Path,
     config_path: Path,
     output_dir: Path,
     observed_date: date,
     force: bool = False,
     dry_run: bool = False,
-    enable_online_list: bool = True,
 ) -> dict[str, Any]:
     date_str = observed_date.isoformat()
     year_str = f"{observed_date.year:04d}"
@@ -492,9 +479,8 @@ def run_archive(
         print(f"[SKIP] {date_str} 已归档（{target_path}），幂等跳过。")
         return {"status": "SKIPPED_EXISTS", "observed_date": date_str, "file": rel_file}
 
-    dl, stats = download_best_gn(config_path, enable_online_list=enable_online_list)
+    dl, stats = download_best_gn(config_path)
     raw_sha = _sha256_hex(dl.raw_bytes)
-    # 固定 mtime=0 确保相同原始字节压缩出完全确定性的 gzip 哈希
     gz_bytes = gzip.compress(dl.raw_bytes, compresslevel=9, mtime=0)
     gz_sha = _sha256_hex(gz_bytes)
     captured_at = now_cst().isoformat(timespec="seconds")
@@ -513,6 +499,7 @@ def run_archive(
         "host": f"{dl.host}:{dl.port}",
         "discovery_source": dl.discovery_source,
         "probed_candidates": dl.probed_candidates,
+        "reachable_candidates": dl.reachable_candidates,
         "latency_ms": dl.latency_ms,
         "captured_at_cst": captured_at,
     }
@@ -522,12 +509,11 @@ def run_archive(
             f"[DRY-RUN OK] {date_str} | {stats['concept_count']} 概念 / "
             f"{stats['stock_count']} 标的 / {stats['member_count']} 成员 | "
             f"主站 {dl.host}:{dl.port} [{dl.discovery_source}] | "
-            f"探测 {dl.probed_candidates} 节点 | 耗时 {dl.latency_ms} ms | "
-            f"raw={len(dl.raw_bytes)}B -> gz={len(gz_bytes)}B"
+            f"验活 {dl.reachable_candidates}/{dl.probed_candidates} 台 | "
+            f"耗时 {dl.latency_ms} ms | raw={len(dl.raw_bytes)}B -> gz={len(gz_bytes)}B"
         )
         return {"status": "DRY_RUN_OK", **record}
 
-    manifest: dict[str, Any]
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
@@ -544,10 +530,7 @@ def run_archive(
     prev_raw_sha = entries[prev_dates[-1]].get("raw_sha256") if prev_dates else None
     record["same_as_prev_raw"] = bool(prev_raw_sha == raw_sha)
 
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(".gz.tmp")
-    tmp_path.write_bytes(gz_bytes)
-    tmp_path.replace(target_path)
+    _atomic_write_bytes(target_path, gz_bytes)
 
     entries[date_str] = record
     sorted_entries = {k: entries[k] for k in sorted(entries)}
@@ -556,17 +539,16 @@ def run_archive(
     manifest["latest_date"] = max(sorted_entries) if sorted_entries else None
     manifest["entries"] = sorted_entries
 
-    manifest_tmp = manifest_path.with_suffix(".json.tmp")
-    manifest_tmp.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    _atomic_write_bytes(
+        manifest_path,
+        (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
     )
-    manifest_tmp.replace(manifest_path)
 
     print(
         f"[ARCHIVED] {date_str} -> {rel_file} | {stats['concept_count']} 概念 / "
         f"{stats['stock_count']} 标的 / {stats['member_count']} 成员 | "
         f"主站 {dl.host}:{dl.port} [{dl.discovery_source}] | "
+        f"验活 {dl.reachable_candidates}/{dl.probed_candidates} 台 | "
         f"耗时 {dl.latency_ms} ms | same_as_prev={record['same_as_prev_raw']}"
     )
     return {"status": "ARCHIVED", **record}
@@ -575,7 +557,7 @@ def run_archive(
 def main(argv: Sequence[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
-        description="通达信概念板块（infoharbor_block.dat）每日静默归档工具"
+        description="通达信概念板块（infoharbor_block.dat）每日静默归档工具（49台官方主站池中心方案）"
     )
     parser.add_argument(
         "--date",
@@ -585,7 +567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--config",
         default=str(repo_root / "config" / "tdx-hosts.json"),
-        help="主站发现配置文件路径",
+        help="官方主站池契约配置文件路径",
     )
     parser.add_argument(
         "--output-dir",
@@ -600,24 +582,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="仅动态探测下载并校验解析，不写入磁盘",
-    )
-    parser.add_argument(
-        "--no-online-list",
-        action="store_true",
-        help="禁用在线公开清单拉取，仅使用配置种子池",
+        help="仅并发验活下载并校验解析，不写入磁盘",
     )
     args = parser.parse_args(argv)
 
     obs_date = date.fromisoformat(args.date) if args.date else now_cst().date()
     run_archive(
-        repo_root=repo_root,
         config_path=Path(args.config),
         output_dir=Path(args.output_dir),
         observed_date=obs_date,
         force=bool(args.force),
         dry_run=bool(args.dry_run),
-        enable_online_list=not bool(args.no_online_list),
     )
     return 0
 
