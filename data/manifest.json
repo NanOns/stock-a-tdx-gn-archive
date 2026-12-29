@@ -1,8 +1,8 @@
 {
   "schema": "STOCK-A-TDX-GN-ARCHIVE/R1",
   "target_file": "infoharbor_block.dat",
-  "updated_at_cst": "2026-12-28T11:50:04+08:00",
-  "total_days": 1,
+  "updated_at_cst": "2026-12-29T18:42:40+08:00",
+  "total_days": 2,
   "entries": {
     "2026-12-28": {
       "observed_date": "2026-12-28",
@@ -22,7 +22,26 @@
       "latency_ms": 5139,
       "captured_at_cst": "2026-12-28T11:50:04+08:00",
       "same_as_prev_raw": false
+    },
+    "2026-12-29": {
+      "observed_date": "2026-12-29",
+      "file": "raw/2026/2026-12-29_infoharbor_block.dat.gz",
+      "protocol": "TDX_ONLINE_TCP_06B9",
+      "raw_bytes": 760192,
+      "gzip_bytes": 182111,
+      "raw_sha256": "8f3c4dcb4303e04d5ed6094f0f39a5b401b24cba961daf968bd74f1378db173d",
+      "gzip_sha256": "6bbc7cdf0016bc0abcfbe2cde721aa74df8c10c07fff45e87cd59a3d82294c8d",
+      "concept_count": 262,
+      "stock_count": 5413,
+      "member_count": 46289,
+      "host": "101.35.121.35:7709",
+      "discovery_source": "CONTRACT_SEED",
+      "probed_candidates": 49,
+      "reachable_candidates": 49,
+      "latency_ms": 7788,
+      "captured_at_cst": "2026-12-29T18:42:40+08:00",
+      "same_as_prev_raw": false
     }
   },
-  "latest_date": "2026-12-28"
+  "latest_date": "2026-12-29"
 }
