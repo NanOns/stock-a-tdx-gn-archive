@@ -602,6 +602,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="仅并发验活下载并校验解析，不写入磁盘",
     )
+    parser.add_argument(
+        "--health-threshold",
+        type=int,
+        default=10,
+        help="可用主站告警下限（实测验活节点低于该值时向 GITHUB_OUTPUT 标记 low_health=true，默认 10）",
+    )
     args = parser.parse_args(argv)
 
     obs_date = (
@@ -616,10 +622,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         force=bool(args.force),
         dry_run=bool(args.dry_run),
     )
+    reachable = result.get("reachable_candidates")
+    probed = result.get("probed_candidates")
+    low_health = (
+        isinstance(reachable, int)
+        and int(args.health_threshold) > 0
+        and reachable < int(args.health_threshold)
+    )
+    if low_health:
+        print(
+            f"[WARN] 通达信可用主站数偏低：{reachable}/{probed}（低于告警阈值 {args.health_threshold}），"
+            "请运行本机 scripts/sync_hosts_from_connect_cfg.py 刷新主站池。"
+        )
     _write_github_output(
         {
             "observed_date": str(result.get("observed_date") or obs_date.isoformat()),
             "status": str(result.get("status") or ""),
+            "reachable_candidates": "" if reachable is None else str(reachable),
+            "probed_candidates": "" if probed is None else str(probed),
+            "low_health": "true" if low_health else "false",
         }
     )
     return 0

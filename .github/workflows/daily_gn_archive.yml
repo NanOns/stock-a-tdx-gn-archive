@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: tdx-gn-daily-archive
@@ -71,3 +72,30 @@ jobs:
           fi
           git commit -m "chore(archive): 归档 ${OBS_DATE} 通达信 GN 概念快照"
           git push
+
+      - name: Alert via GitHub Issue on low reachable TDX hosts
+        if: steps.archive.outputs.low_health == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REACHABLE: ${{ steps.archive.outputs.reachable_candidates }}
+          PROBED: ${{ steps.archive.outputs.probed_candidates }}
+          OBS_DATE: ${{ steps.archive.outputs.observed_date }}
+        run: |
+          TITLE="[告警] 通达信主站池可用节点偏低（建议刷新 connect.cfg）"
+          BODY=$(cat <<EOF
+          **业务日期**：${OBS_DATE}
+          **实测验活**：${REACHABLE}/${PROBED} 台（低于告警下限 10 台）
+          **触发 Run**：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          建议在本机运行同步脚本刷新最新通达信主站池：
+          \`\`\`powershell
+          python scripts/sync_hosts_from_connect_cfg.py --push
+          \`\`\`
+          EOF
+          )
+          EXISTING=$(gh issue list --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
