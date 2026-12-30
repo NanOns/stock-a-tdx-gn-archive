@@ -41,6 +41,7 @@ jobs:
           python-version: "3.12"
 
       - name: Run TDX GN daily archive (49-host official pool + business probe)
+        id: archive
         env:
           INPUT_DATE: ${{ inputs.date }}
           INPUT_FORCE: ${{ inputs.force }}
@@ -64,6 +65,9 @@ jobs:
             echo "当日无新增或变更归档，跳过提交。"
             exit 0
           fi
-          CST_DATE=$(TZ='Asia/Shanghai' date +%Y-%m-%d)
-          git commit -m "chore(archive): 归档 ${CST_DATE} 通达信 GN 概念快照"
+          OBS_DATE="${{ steps.archive.outputs.observed_date }}"
+          if [ -z "$OBS_DATE" ]; then
+            OBS_DATE=$(TZ='Asia/Shanghai' date +%Y-%m-%d)
+          fi
+          git commit -m "chore(archive): 归档 ${OBS_DATE} 通达信 GN 概念快照"
           git push

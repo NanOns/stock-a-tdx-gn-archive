@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
+EOD_CUTOFF_HM = (15, 5)
 TARGET_FILE = "infoharbor_block.dat"
 PROTOCOL_NAME = "TDX_ONLINE_TCP_06B9"
 ENV_HOSTS_KEY = "STOCK_A_TDX_HOSTS"
@@ -83,6 +84,23 @@ class DownloadResult:
 
 def now_cst() -> datetime:
     return datetime.now(SHANGHAI_TZ)
+
+
+def resolve_default_observed_date(now: datetime | None = None) -> date:
+    """按北京时间 15:05 盘后切日：00:00~15:04 归属上一自然日，防止 GitHub 定时拖过零点提前占坑次日。"""
+    dt = (now or now_cst()).astimezone(SHANGHAI_TZ)
+    if (dt.hour, dt.minute) >= EOD_CUTOFF_HM:
+        return dt.date()
+    return dt.date() - timedelta(days=1)
+
+
+def _write_github_output(values: Mapping[str, str]) -> None:
+    out_path = (os.environ.get("GITHUB_OUTPUT") or "").strip()
+    if not out_path:
+        return
+    with Path(out_path).open("a", encoding="utf-8") as fh:
+        for k, v in values.items():
+            fh.write(f"{k}={v}\n")
 
 
 def is_public_ipv4(host: str) -> bool:
@@ -562,7 +580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--date",
         default=None,
-        help="归档业务日期 YYYY-MM-DD（默认东八区北京时间今日）",
+        help="归档业务日期 YYYY-MM-DD（默认按北京时间 15:05 盘后切日，15:05 前自动回退昨日）",
     )
     parser.add_argument(
         "--config",
@@ -586,13 +604,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    obs_date = date.fromisoformat(args.date) if args.date else now_cst().date()
-    run_archive(
+    obs_date = (
+        date.fromisoformat(args.date)
+        if args.date
+        else resolve_default_observed_date()
+    )
+    result = run_archive(
         config_path=Path(args.config),
         output_dir=Path(args.output_dir),
         observed_date=obs_date,
         force=bool(args.force),
         dry_run=bool(args.dry_run),
+    )
+    _write_github_output(
+        {
+            "observed_date": str(result.get("observed_date") or obs_date.isoformat()),
+            "status": str(result.get("status") or ""),
+        }
     )
     return 0
 
